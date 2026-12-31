@@ -1,0 +1,120 @@
+diff --git a/include/mgba/internal/gba/memory.h b/include/mgba/internal/gba/memory.h
+index 0aad91261..3e8168ec3 100644
+--- a/include/mgba/internal/gba/memory.h
++++ b/include/mgba/internal/gba/memory.h
+@@ -104,6 +104,8 @@ struct GBAMemory {
+ 	uint32_t* wram;
+ 	uint32_t* iwram;
+ 	uint32_t* rom;
++	uint32_t* romHigh; // second 32 MiB of an expanded ROM, or NULL
++	size_t romHighSize;
+ 	uint16_t io[512];
+ 
+ 	struct GBACartridgeHardware hw;
+diff --git a/src/gba/gba.c b/src/gba/gba.c
+index c30bd9439..b0eab324f 100644
+--- a/src/gba/gba.c
++++ b/src/gba/gba.c
+@@ -138,6 +138,11 @@ static void GBAInit(void* cpu, struct mCPUComponent* component) {
+ }
+ 
+ void GBAUnloadROM(struct GBA* gba) {
++	if (gba->memory.romHigh) {
++		mappedMemoryFree(gba->memory.romHigh, GBA_SIZE_ROM0);
++		gba->memory.romHigh = NULL;
++		gba->memory.romHighSize = 0;
++	}
+ 	GBAMemoryClearAGBPrint(gba);
+ 	if (gba->memory.unl.type) {
+ 		GBAUnlCartUnload(gba);
+@@ -444,6 +449,32 @@ bool GBALoadROM(struct GBA* gba, struct VFile* vf) {
+ 			gba->memory.rom = anonymousMemoryMap(GBA_SIZE_ROM0);
+ #endif
+ 		} else {
++			size_t high = gba->pristineRomSize - GBA_SIZE_ROM0;
++			if (high > GBA_SIZE_ROM0) {
++				high = GBA_SIZE_ROM0;
++			}
++			uint8_t* bank = anonymousMemoryMap(GBA_SIZE_ROM0);
++			if (bank) {
++				memset(bank, 0xFF, GBA_SIZE_ROM0);
++				vf->seek(vf, GBA_SIZE_ROM0, SEEK_SET);
++				bool used = false;
++				if (vf->read(vf, bank, high) == (ssize_t) high && (bank[0] == 0x00 || bank[0] == 0xFF)) {
++					size_t i;
++					for (i = 1; i < high && !used; ++i) {
++						used = bank[i] != bank[0];
++					}
++				} else {
++					used = true;
++				}
++				if (used) {
++					gba->memory.romHigh = (uint32_t*) bank;
++					gba->memory.romHighSize = high;
++				} else {
++					// Only padding: behave like a normal 32 MiB cartridge.
++					mappedMemoryFree(bank, GBA_SIZE_ROM0);
++				}
++			}
++			vf->seek(vf, 0, SEEK_SET);
+ 			gba->memory.rom = vf->map(vf, GBA_SIZE_ROM0, MAP_READ);
+ 			gba->memory.romSize = GBA_SIZE_ROM0;
+ 		}
+diff --git a/src/gba/memory.c b/src/gba/memory.c
+index aa01fdcc7..d4b198426 100644
+--- a/src/gba/memory.c
++++ b/src/gba/memory.c
+@@ -22,6 +22,8 @@
+ 
+ mLOG_DEFINE_CATEGORY(GBA_MEM, "GBA Memory", "gba.memory");
+ 
++#define IN_HIGH_BANK(ADDR) (memory->romHigh && (((ADDR) >> BASE_OFFSET) & ~1) == GBA_REGION_ROM1)
++
+ static void _pristineCow(struct GBA* gba);
+ static void _agbPrintStore(struct GBA* gba, uint32_t address, int16_t value);
+ static int16_t  _agbPrintLoad(struct GBA* gba, uint32_t address);
+@@ -344,6 +346,11 @@ static void GBASetActiveRegion(struct ARMCore* cpu, uint32_t address) {
+ 		cpu->memory.accessSource = mACCESS_PROGRAM;
+ 		cpu->memory.activeRegion = memory->rom;
+ 		cpu->memory.activeMask = memory->romMask;
++		if (IN_HIGH_BANK(address)) {
++			cpu->memory.activeRegion = memory->romHigh;
++			cpu->memory.activeMask = GBA_SIZE_ROM0 - 1;
++			break;
++		}
+ 		if ((address & (GBA_SIZE_ROM0 - 1)) < memory->romSize) {
+ 			break;
+ 		}
+@@ -424,7 +431,9 @@ static void GBASetActiveRegion(struct ARMCore* cpu, uint32_t address) {
+ 
+ #define LOAD_CART \
+ 	wait += waitstatesRegion[address >> BASE_OFFSET]; \
+-	if ((address & (GBA_SIZE_ROM0 - 4)) < memory->romSize) { \
++	if (IN_HIGH_BANK(address)) { \
++		LOAD_32(value, address & (GBA_SIZE_ROM0 - 4), memory->romHigh); \
++	} else if ((address & (GBA_SIZE_ROM0 - 4)) < memory->romSize) { \
+ 		LOAD_32(value, address & (GBA_SIZE_ROM0 - 4), memory->rom); \
+ 	} else if (memory->unl.type == GBA_UNL_CART_VFAME) { \
+ 		value = GBAVFameGetPatternValue(address, 32); \
+@@ -589,7 +598,9 @@ uint32_t GBALoad16(struct ARMCore* cpu, uint32_t address, int* cycleCounter) {
+ 	case GBA_REGION_ROM1_EX:
+ 	case GBA_REGION_ROM2:
+ 		wait = memory->waitstatesNonseq16[address >> BASE_OFFSET];
+-		if ((address & (GBA_SIZE_ROM0 - 2)) < memory->romSize) {
++		if (IN_HIGH_BANK(address)) {
++			LOAD_16(value, address & (GBA_SIZE_ROM0 - 2), memory->romHigh);
++		} else if ((address & (GBA_SIZE_ROM0 - 2)) < memory->romSize) {
+ 			LOAD_16(value, address & (GBA_SIZE_ROM0 - 2), memory->rom);
+ 		} else if (memory->unl.type == GBA_UNL_CART_VFAME) {
+ 			value = GBAVFameGetPatternValue(address, 16);
+@@ -705,7 +716,9 @@ uint32_t GBALoad8(struct ARMCore* cpu, uint32_t address, int* cycleCounter) {
+ 	case GBA_REGION_ROM2:
+ 	case GBA_REGION_ROM2_EX:
+ 		wait = memory->waitstatesNonseq16[address >> BASE_OFFSET];
+-		if ((address & (GBA_SIZE_ROM0 - 1)) < memory->romSize) {
++		if (IN_HIGH_BANK(address)) {
++			value = ((uint8_t*) memory->romHigh)[address & (GBA_SIZE_ROM0 - 1)];
++		} else if ((address & (GBA_SIZE_ROM0 - 1)) < memory->romSize) {
+ 			value = ((uint8_t*) memory->rom)[address & (GBA_SIZE_ROM0 - 1)];
+ 		} else if (memory->unl.type == GBA_UNL_CART_VFAME) {
+ 			value = GBAVFameGetPatternValue(address, 8);
