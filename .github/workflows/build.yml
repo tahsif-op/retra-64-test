@@ -47,7 +47,11 @@ jobs:
 
       - name: Add 64 MB ROM support to the core
         working-directory: retra/third_party/mgba
-        run: git apply --verbose ../../../mine/retra64-core.patch
+        run: |
+          git apply --verbose ../../../mine/retra64-core.patch
+          # Retra normally refuses a changed core. This test app changes it on purpose.
+          sed -i 's/if(NOT RETRA_MGBA_DIRTY STREQUAL "")/if(FALSE)/' ../../app/src/main/cpp/CMakeLists.txt
+          grep -q 'if(FALSE)' ../../app/src/main/cpp/CMakeLists.txt
 
       - name: Set up your signing key
         working-directory: retra
