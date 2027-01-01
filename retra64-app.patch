@@ -260,6 +260,65 @@ index 4ffb8ee..f671b6c 100644
                      // Display-locked DS runs a little fast (0.29% at 60 Hz); read its audio as fast.
                      clockRatio = if (vsyncLocked) vsyncPacer?.clockRatio ?: 1.0 else 1.0
                  )
+diff --git a/app/src/main/java/com/retra/emulator/GameplayController.kt b/app/src/main/java/com/retra/emulator/GameplayController.kt
+index 202281f..29b95e7 100644
+--- a/app/src/main/java/com/retra/emulator/GameplayController.kt
++++ b/app/src/main/java/com/retra/emulator/GameplayController.kt
+@@ -269,6 +269,7 @@ internal class MenuTile(
+     val icon: Int,
+     val enabled: Boolean = true,
+     val active: Boolean = false,
++    val onHold: (() -> Unit)? = null,
+     val onClick: () -> Unit
+ )
+ 
+@@ -284,6 +285,8 @@ internal fun MainActivity.addMenuTiles(parent: LinearLayout, tiles: List<MenuTil
+                 gravity = Gravity.CENTER
+                 isClickable = true
+                 isFocusable = true
++                val hold = tile.onHold
++                if (hold != null && tile.enabled) setOnLongClickListener { hold(); true }
+                 contentDescription = uiText(tile.title)
+                 background = menuRowBackground(
+                     20f,
+@@ -371,7 +374,10 @@ internal fun MainActivity.renderGameplayMainMenu(dialog: Dialog) {
+             if (normalSpeed) "Speed" else EmulationSpeedPolicy.format(activeEmulationSpeed),
+             R.drawable.ic_menu_fast_forward,
+             enabled = !speedRestrictedByLink,
+-            active = !normalSpeed
++            active = !normalSpeed,
++            onHold = {
++                if (!speedRestrictedByLink) showSpeedPicker { dialog.dismiss() }
++            }
+         ) {
+             if (speedRestrictedByLink) {
+                 RetraNotice.makeText(this, "Disabled while linked", RetraNotice.LENGTH_SHORT).show()
+@@ -766,6 +772,25 @@ internal fun MainActivity.toggleFastForward() {
+     updateFastForwardUi()
+ }
+ 
++/** Hold the menu's Speed tile: choose a speed and start using it at once. */
++internal fun MainActivity.showSpeedPicker(onChosen: () -> Unit) {
++    val speeds = doubleArrayOf(1.5, 2.0, 3.0, 4.0, 8.0, 16.0)
++    val labels = speeds.map { EmulationSpeedPolicy.format(it) }.toTypedArray()
++    val current = speeds.indexOfFirst { kotlin.math.abs(it - preferredEmulationSpeed) < 0.001 }
++    val picker = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
++        .setTitle("Fast-forward speed")
++        .setSingleChoiceItems(labels, current) { shown, index ->
++            preferredEmulationSpeed = speeds[index]
++            prefs.edit().putString(MainActivity.EMULATION_SPEED_PREF, preferredEmulationSpeed.toString()).apply()
++            activeEmulationSpeed = preferredEmulationSpeed
++            updateFastForwardUi()
++            shown.dismiss()
++            onChosen()
++        }
++        .create()
++    showDialogKeepingGameplayFullscreen(picker)
++}
++
+ internal fun MainActivity.updateFastForwardUi() {
+     // The Speed button lights up while the game runs faster than normal.
+     if (hasBinding()) applyTouchPadConfig()
 diff --git a/app/src/main/java/com/retra/emulator/GameplayLayoutController.kt b/app/src/main/java/com/retra/emulator/GameplayLayoutController.kt
 index d46543f..d4781c9 100644
 --- a/app/src/main/java/com/retra/emulator/GameplayLayoutController.kt
